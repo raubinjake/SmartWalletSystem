@@ -4,6 +4,8 @@ A backend for a simple digital wallet service (Laravel 12, token auth). The goal
 that is correct and reliable**: balances never go negative, money is never lost or duplicated, and the
 system behaves correctly under concurrent requests.
 
+**Repository:** https://github.com/raubinjake/SmartWalletSystem
+
 > Built against the brief "Laravel and Angular/React Practical". **Scope note:** requirement #4
 > (append-only ledger / full traceability) was explicitly removed from scope, so `wallets.balance_minor`
 > is the system of record. A `transactions` table still records every money event (powering history,
@@ -50,6 +52,9 @@ Every requirement has a test (38 tests / 160 assertions). See `tests/`.
 ## Setup
 
 ```bash
+git clone git@github.com:raubinjake/SmartWalletSystem.git
+cd SmartWalletSystem
+
 composer install
 cp .env.example .env          # if you don't already have a .env
 php artisan key:generate
@@ -127,19 +132,105 @@ curl -s -X POST $B/transfers -H "Authorization: Bearer $TOKEN" -H 'Accept: appli
 
 ## Tests
 
-The suite runs on the `smart_wallet_test` MySQL database (configured in `phpunit.xml`).
+**44 tests / 183 assertions**, run against the `smart_wallet_test` MySQL database (configured in
+`phpunit.xml`). MySQL is mandatory: `SELECT ... FOR UPDATE` is a no-op on SQLite, so the concurrency
+tests would silently pass there.
 
 ```bash
 DB_DATABASE=smart_wallet_test php artisan migrate    # ensure the test schema exists
-php artisan test
+php artisan test                                     # run everything
+php artisan test --filter=ConcurrencyTest            # run one group
 ```
 
-Highlights:
-- `ConcurrencyTest` spawns **real OS processes** racing on MySQL: two simultaneous full-balance
-  transfers → exactly one succeeds, balance ends at 0 and never negative; opposing transfers never deadlock.
-- `IdempotencyTest` proves a replayed key moves money exactly once.
-- `AutoRetryTest` proves retry-success moves money once, exhaustion fails after 3 attempts with no money
-  moved, permanent failures are never retried, and re-applying a completed payment is a no-op (crash-safety).
+Every numbered requirement is backed by at least one test. The suite uses `DatabaseTruncation` (not a
+wrapping transaction) so real `COMMIT`s happen — required for `FOR UPDATE` locking and for
+`DB::afterCommit()` queued jobs to fire.
+
+### Test catalogue
+
+#### `tests/Unit/FailureClassifierTest.php` — temporary vs permanent failures (req 11)
+| Test | Asserts |
+|---|---|
+| temporary payment exception is temporary | a `TemporaryPaymentException` is retryable |
+| insufficient funds is permanent | a domain rejection is never retried |
+| generic exception is permanent | unknown errors default to permanent |
+| database deadlock is temporary | MySQL deadlock / lock-wait (1213/1205, SQLSTATE 40001) is retryable |
+
+#### `tests/Feature/AuthTest.php` — auth & wallet provisioning (req 1, 2)
+| Test | Asserts |
+|---|---|
+| registration creates user wallet and token | user + wallet created atomically; bearer token issued |
+| registration rejects duplicate email | `422 VALIDATION_ERROR` |
+| login returns token with correct password | `200` + token |
+| login rejects wrong password | `401 INVALID_CREDENTIALS` |
+| protected route requires token | `401 UNAUTHENTICATED` without a token |
+
+#### `tests/Feature/WalletOperationsTest.php` — money movement & validation (req 3, 9)
+| Test | Asserts |
+|---|---|
+| deposit increases balance and records a transaction | balance credited; `transactions` row written |
+| withdraw decreases balance | balance debited correctly |
+| withdraw beyond balance is rejected and leaves balance untouched | `422 INSUFFICIENT_FUNDS`; no mutation |
+| transfer moves money and conserves total | sender − X, recipient + X, **total conserved** |
+| transfer beyond balance moves no money | `422`; both balances unchanged |
+| self transfer is rejected | `422 INVALID_RECIPIENT` |
+| non positive amounts are rejected | `0` / negative → `422 VALIDATION_ERROR`; no transaction created |
+
+#### `tests/Feature/IdempotencyTest.php` — idempotency contract (req 6)
+| Test | Asserts |
+|---|---|
+| replaying the same key moves money only once | one transaction; cached body; `Idempotent-Replayed` header |
+| reusing a key with a different payload is rejected | `422 IDEMPOTENCY_KEY_REUSE` |
+| missing key is rejected | `422 IDEMPOTENCY_KEY_REQUIRED` |
+| in flight duplicate is conflicted then replays once completed | in-progress duplicate → `409 REQUEST_IN_PROGRESS` |
+| completed key replays and mismatch is reuse | completed key replays; different hash → reuse error |
+| unique constraint enforces one row per user and key | `UNIQUE(user_id, key)` rejects a second row |
+
+#### `tests/Feature/IdempotencyHardeningTest.php` — audit regressions: at-most-once money
+| Test | Asserts |
+|---|---|
+| rerunning a transfer with the same key never double spends | a re-run (stale-reclaim / crash window) resolves to the same transaction; money moves once |
+| replaying a failed operation resurfaces the same error without side effects | a failed op replays the same error; no new transaction |
+| a thrown operation releases the idempotency key so retries are not blocked | a 4xx releases the key; not left dangling `in_progress` |
+
+#### `tests/Feature/AuthorizationTest.php` — ownership & isolation (req 7)
+| Test | Asserts |
+|---|---|
+| a third party cannot read someone elses transaction | outsider → `403`; participant/initiator → `200` |
+| wallet endpoint only returns callers own wallet | `GET /wallet` is always the caller's |
+| transaction history only shows own transactions | history is scoped to the caller's wallet |
+
+#### `tests/Feature/RateLimitTest.php` — throttling (req 8)
+| Test | Asserts |
+|---|---|
+| money endpoints are rate limited per user | 21st request/min → `429 RATE_LIMITED` + `Retry-After` |
+| login is rate limited per ip and email | 6th login/min → `429` |
+
+#### `tests/Feature/BackgroundJobsTest.php` — off-request work (req 10)
+| Test | Asserts |
+|---|---|
+| transfer dispatches audit and notification jobs after commit | both jobs pushed via `afterCommit` |
+| transfer records audit and notifies both participants | `audit_logs` row + 2 notifications written |
+| audit entry is not duplicated when the job reruns | `UNIQUE(transaction_id, action)` → no duplicate on re-run |
+| no success audit or notification when the transfer fails | a failed transfer produces no success audit/notification |
+
+#### `tests/Feature/AutoRetryTest.php` — auto-retry state machine (req 11)
+| Test | Asserts |
+|---|---|
+| a temporary failure schedules a retry without moving money | status `retry_scheduled`; balances untouched |
+| retry succeeds and moves money exactly once | scheduler runs it → `completed`; money moved once |
+| payment fails after three exhausted retries | 3 attempts → `failed`; no money moved; failure notified |
+| a permanent failure is never retried | permanent error → `failed` immediately; zero retries scheduled |
+| a double dispatched retry is claimed once | overlapping dispatch → attempts incremented once; money once |
+| failure handlers cannot clobber a completed transaction | guarded transitions never move a `completed` row back (no double-spend) |
+| scheduler reaps a stuck processing payment | a crashed-mid-retry `processing` row is recovered |
+| reapplying a completed payment is a no op | re-running `applyMovement` on a completed tx moves no money (crash-safety) |
+
+#### `tests/Feature/ConcurrencyTest.php` — the headline (req 5), real OS processes on MySQL
+| Test | Asserts |
+|---|---|
+| two parallel transfers cannot double spend | two simultaneous full-balance transfers → exactly one succeeds; balance ends at `0`, never negative |
+| opposing transfers do not deadlock | A→B and B→A racing both complete (ascending-id lock order); net zero |
 
 ## Design notes & assumptions
 
