@@ -1,0 +1,748 @@
+openapi: 3.0.3
+info:
+  title: Smart Wallet System API
+  version: "1.0.0"
+  description: |
+    A backend for a digital wallet service (Laravel 12, Sanctum token auth).
+
+    ## Conventions
+
+    - **Money is always integer minor units** (paise/cents) — never floats. `10000` = ₹100.00.
+    - **Auth:** every endpoint except `register` / `login` requires `Authorization: Bearer <token>`.
+    - **Idempotency:** the money-mutating endpoints (`deposit`, `withdraw`, `transfers`) require an
+      `Idempotency-Key` header. Re-sending the same key with the same payload replays the original
+      response (with header `Idempotent-Replayed: true`) and never moves money twice.
+    - **Errors** use one envelope: `{ "error": { "code": "...", "message": "..." } }`. Validation
+      errors add a `details` map of field → messages.
+    - **Resource wrapping:** wallet/transaction responses are wrapped in a top-level `data` key.
+      `register` / `login` return their fields at the top level.
+    - **Rate limits:** auth endpoints 5/min (per IP+email); money endpoints 20/min (per user).
+      Exceeding either returns `429 RATE_LIMITED`.
+  contact:
+    name: Smart Wallet System
+    url: https://github.com/raubinjake/SmartWalletSystem
+
+servers:
+  - url: /
+    description: Current host (relative — works under `php artisan serve` and MAMP)
+  - url: http://127.0.0.1:8000
+    description: Local Laravel dev server
+
+tags:
+  - name: Auth
+    description: Registration, login, logout (token lifecycle)
+  - name: Wallet
+    description: Balance, history, deposits and withdrawals
+  - name: Transfers
+    description: Wallet-to-wallet transfers (with optional auto-retry)
+
+security:
+  - bearerAuth: []
+
+paths:
+  /api/register:
+    post:
+      tags: [Auth]
+      summary: Register a new user (creates user + wallet, returns a token)
+      description: |
+        Creates a user and their wallet atomically (a user can never exist without a wallet), then
+        issues a bearer token. Public endpoint, rate limited 5/min per IP+email.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/RegisterRequest'
+      responses:
+        '201':
+          description: User created; bearer token issued.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RegisterResponse'
+              example:
+                user: { id: 1, name: "Alice", email: "alice@example.com" }
+                token: "1|abcdef0123456789ABCDEF..."
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/login:
+    post:
+      tags: [Auth]
+      summary: Log in and obtain a bearer token
+      description: Public endpoint, rate limited 5/min per IP+email.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Authenticated; bearer token issued.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginResponse'
+              example:
+                token: "2|abcdef0123456789ABCDEF..."
+        '401':
+          description: Invalid credentials.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: { code: "INVALID_CREDENTIALS", message: "The provided credentials are incorrect." }
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/logout:
+    post:
+      tags: [Auth]
+      summary: Revoke the current access token
+      responses:
+        '204':
+          description: Token revoked (no content).
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+
+  /api/wallet:
+    get:
+      tags: [Wallet]
+      summary: Get the caller's wallet (balance)
+      description: Always returns the authenticated caller's own wallet.
+      responses:
+        '200':
+          description: The caller's wallet.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WalletEnvelope'
+              example:
+                data: { id: 1, currency: "INR", balance_minor: 10000 }
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/UnauthorizedWallet'
+
+  /api/wallet/transactions:
+    get:
+      tags: [Wallet]
+      summary: Paginated transaction history for the caller's wallet
+      description: |
+        Returns transactions where the caller's wallet is the source or destination, newest first,
+        20 per page.
+      parameters:
+        - name: page
+          in: query
+          required: false
+          description: Page number (1-based).
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+      responses:
+        '200':
+          description: A page of transactions.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransactionCollection'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+
+  /api/wallet/deposit:
+    post:
+      tags: [Wallet]
+      summary: Deposit money into the caller's wallet
+      description: Requires an `Idempotency-Key`. Rate limited 20/min per user.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AmountRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/AmountRequest'
+      responses:
+        '201':
+          description: Deposit completed; the resulting transaction.
+          headers:
+            Idempotent-Replayed:
+              $ref: '#/components/headers/IdempotentReplayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransactionEnvelope'
+              example:
+                data:
+                  uuid: "9b1c2d3e-4f56-7890-abcd-ef0123456789"
+                  type: "deposit"
+                  status: "completed"
+                  amount_minor: 10000
+                  currency: "INR"
+                  from_wallet_id: null
+                  to_wallet_id: 1
+                  from_balance_after_minor: null
+                  to_balance_after_minor: 10000
+                  auto_retry: false
+                  attempts: 1
+                  last_error_code: null
+                  created_at: "2026-06-09T12:00:00+00:00"
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/UnauthorizedWallet'
+        '409':
+          $ref: '#/components/responses/RequestInProgress'
+        '422':
+          $ref: '#/components/responses/MoneyValidationError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/wallet/withdraw:
+    post:
+      tags: [Wallet]
+      summary: Withdraw money from the caller's wallet
+      description: Requires an `Idempotency-Key`. Rate limited 20/min per user.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AmountRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/AmountRequest'
+      responses:
+        '201':
+          description: Withdrawal completed; the resulting transaction.
+          headers:
+            Idempotent-Replayed:
+              $ref: '#/components/headers/IdempotentReplayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransactionEnvelope'
+              example:
+                data:
+                  uuid: "1a2b3c4d-5e6f-7081-92a3-b4c5d6e7f809"
+                  type: "withdraw"
+                  status: "completed"
+                  amount_minor: 3000
+                  currency: "INR"
+                  from_wallet_id: 1
+                  to_wallet_id: null
+                  from_balance_after_minor: 7000
+                  to_balance_after_minor: null
+                  auto_retry: false
+                  attempts: 1
+                  last_error_code: null
+                  created_at: "2026-06-09T12:05:00+00:00"
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/UnauthorizedWallet'
+        '409':
+          $ref: '#/components/responses/RequestInProgress'
+        '422':
+          description: |
+            Validation failed, idempotency-key problem, or **insufficient funds**
+            (`INSUFFICIENT_FUNDS`). Insufficient funds leaves the balance untouched.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                insufficientFunds:
+                  value:
+                    error: { code: "INSUFFICIENT_FUNDS", message: "Insufficient funds for this operation." }
+                validation:
+                  value:
+                    error:
+                      code: "VALIDATION_ERROR"
+                      message: "The given data was invalid."
+                      details: { amount_minor: ["The amount minor must be at least 1."] }
+                keyRequired:
+                  value:
+                    error: { code: "IDEMPOTENCY_KEY_REQUIRED", message: "The Idempotency-Key header is required for this request." }
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/transfers:
+    post:
+      tags: [Transfers]
+      summary: Transfer money to another user's wallet
+      description: |
+        Moves `amount_minor` from the caller's wallet to the recipient's. Requires an `Idempotency-Key`.
+
+        - Returns **201** when the transfer completes synchronously.
+        - Returns **202** when a *temporary* failure occurred and `auto_retry` was enabled: the transfer
+          is `retry_scheduled` and the background scheduler will retry it (max 3 attempts). Poll
+          `GET /api/transfers/{uuid}` for the final status.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TransferRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/TransferRequest'
+      responses:
+        '201':
+          description: Transfer completed.
+          headers:
+            Idempotent-Replayed:
+              $ref: '#/components/headers/IdempotentReplayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransactionEnvelope'
+              example:
+                data:
+                  uuid: "7f8e9d0c-1b2a-3948-5766-8594a3b2c1d0"
+                  type: "transfer"
+                  status: "completed"
+                  amount_minor: 3000
+                  currency: "INR"
+                  from_wallet_id: 1
+                  to_wallet_id: 2
+                  from_balance_after_minor: 7000
+                  to_balance_after_minor: null
+                  auto_retry: false
+                  attempts: 1
+                  last_error_code: null
+                  created_at: "2026-06-09T12:10:00+00:00"
+        '202':
+          description: Transfer accepted and scheduled for auto-retry after a temporary failure.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransactionEnvelope'
+              example:
+                data:
+                  uuid: "7f8e9d0c-1b2a-3948-5766-8594a3b2c1d0"
+                  type: "transfer"
+                  status: "retry_scheduled"
+                  amount_minor: 3000
+                  currency: "INR"
+                  from_wallet_id: 1
+                  to_wallet_id: 2
+                  from_balance_after_minor: null
+                  to_balance_after_minor: null
+                  auto_retry: true
+                  attempts: 1
+                  last_error_code: "PAYMENT_TEMPORARILY_UNAVAILABLE"
+                  created_at: "2026-06-09T12:10:00+00:00"
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '409':
+          $ref: '#/components/responses/RequestInProgress'
+        '422':
+          description: |
+            Validation failed, idempotency-key problem, **insufficient funds**
+            (`INSUFFICIENT_FUNDS`), or **invalid recipient** (`INVALID_RECIPIENT` — self-transfer,
+            unknown recipient, or currency mismatch).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              examples:
+                insufficientFunds:
+                  value:
+                    error: { code: "INSUFFICIENT_FUNDS", message: "Insufficient funds for this operation." }
+                invalidRecipient:
+                  value:
+                    error: { code: "INVALID_RECIPIENT", message: "You cannot transfer to your own wallet." }
+                validation:
+                  value:
+                    error:
+                      code: "VALIDATION_ERROR"
+                      message: "The given data was invalid."
+                      details: { to_user_id: ["The selected to user id is invalid."] }
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: |
+            A temporary payment failure occurred and the request did **not** opt into auto-retry.
+            The error is surfaced directly.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: { code: "PAYMENT_TEMPORARILY_UNAVAILABLE", message: "The payment could not be processed right now. Please retry." }
+
+  /api/transfers/{uuid}:
+    get:
+      tags: [Transfers]
+      summary: Poll a transfer's status
+      description: |
+        Returns the transaction identified by `uuid`. Only a participant (sender, recipient, or
+        initiator) may view it.
+      parameters:
+        - name: uuid
+          in: path
+          required: true
+          description: The transfer's UUID (returned when it was created).
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: The transaction.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransactionEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/UnauthorizedWallet'
+        '404':
+          description: No transaction with that UUID.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: { code: "NOT_FOUND", message: "Resource not found." }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Sanctum personal access token, returned by `register` / `login`.
+
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: |
+        A client-generated unique key for this logical operation. Re-sending the same key with the
+        same payload replays the original response and never moves money twice.
+      schema:
+        type: string
+        example: "dep-1"
+
+  headers:
+    IdempotentReplayed:
+      description: Present and `true` when this response was replayed from a prior identical request.
+      schema:
+        type: string
+        enum: ["true"]
+
+  schemas:
+    RegisterRequest:
+      type: object
+      required: [name, email, password]
+      properties:
+        name:
+          type: string
+          maxLength: 255
+          example: "Alice"
+        email:
+          type: string
+          format: email
+          maxLength: 255
+          example: "alice@example.com"
+        password:
+          type: string
+          format: password
+          minLength: 8
+          example: "password123"
+
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+          example: "alice@example.com"
+        password:
+          type: string
+          format: password
+          example: "password123"
+
+    AmountRequest:
+      type: object
+      required: [amount_minor]
+      properties:
+        amount_minor:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Amount in minor units (paise/cents). Must be a positive integer.
+          example: 10000
+
+    TransferRequest:
+      type: object
+      required: [to_user_id, amount_minor]
+      properties:
+        to_user_id:
+          type: integer
+          description: Recipient user id. Must exist and not be the caller.
+          example: 2
+        amount_minor:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Amount in minor units (paise/cents).
+          example: 3000
+        auto_retry:
+          type: boolean
+          default: false
+          description: If true, a *temporary* failure schedules a background retry (max 3) instead of failing.
+          example: true
+
+    RegisterResponse:
+      type: object
+      properties:
+        user:
+          type: object
+          properties:
+            id: { type: integer, example: 1 }
+            name: { type: string, example: "Alice" }
+            email: { type: string, format: email, example: "alice@example.com" }
+        token:
+          type: string
+          description: "Bearer token to send in the `Authorization: Bearer <token>` header."
+          example: "1|abcdef0123456789ABCDEF..."
+
+    LoginResponse:
+      type: object
+      properties:
+        token:
+          type: string
+          example: "2|abcdef0123456789ABCDEF..."
+
+    Wallet:
+      type: object
+      properties:
+        id: { type: integer, example: 1 }
+        currency: { type: string, example: "INR" }
+        balance_minor:
+          type: integer
+          format: int64
+          description: Current balance in minor units. Never negative.
+          example: 10000
+
+    WalletEnvelope:
+      type: object
+      properties:
+        data:
+          $ref: '#/components/schemas/Wallet'
+
+    Transaction:
+      type: object
+      properties:
+        uuid:
+          type: string
+          format: uuid
+          example: "9b1c2d3e-4f56-7890-abcd-ef0123456789"
+        type:
+          type: string
+          enum: [deposit, withdraw, transfer]
+        status:
+          type: string
+          enum: [pending, processing, completed, retry_scheduled, failed]
+        amount_minor:
+          type: integer
+          format: int64
+          example: 10000
+        currency:
+          type: string
+          example: "INR"
+        from_wallet_id:
+          type: integer
+          nullable: true
+          description: Source wallet (null for deposits).
+          example: 1
+        to_wallet_id:
+          type: integer
+          nullable: true
+          description: Destination wallet (null for withdrawals).
+          example: 2
+        from_balance_after_minor:
+          type: integer
+          format: int64
+          nullable: true
+          description: Source balance after the move — only populated when the viewer owns that wallet.
+          example: 7000
+        to_balance_after_minor:
+          type: integer
+          format: int64
+          nullable: true
+          description: Destination balance after the move — only populated when the viewer owns that wallet.
+          example: null
+        auto_retry:
+          type: boolean
+          example: false
+        attempts:
+          type: integer
+          example: 1
+        last_error_code:
+          type: string
+          nullable: true
+          description: Machine code of the most recent failure, if any.
+          example: null
+        created_at:
+          type: string
+          format: date-time
+          nullable: true
+          example: "2026-06-09T12:00:00+00:00"
+
+    TransactionEnvelope:
+      type: object
+      properties:
+        data:
+          $ref: '#/components/schemas/Transaction'
+
+    TransactionCollection:
+      type: object
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Transaction'
+        links:
+          type: object
+          properties:
+            first: { type: string, nullable: true, example: "http://127.0.0.1:8000/api/wallet/transactions?page=1" }
+            last:  { type: string, nullable: true, example: "http://127.0.0.1:8000/api/wallet/transactions?page=3" }
+            prev:  { type: string, nullable: true, example: null }
+            next:  { type: string, nullable: true, example: "http://127.0.0.1:8000/api/wallet/transactions?page=2" }
+        meta:
+          type: object
+          properties:
+            current_page: { type: integer, example: 1 }
+            from: { type: integer, nullable: true, example: 1 }
+            last_page: { type: integer, example: 3 }
+            path: { type: string, example: "http://127.0.0.1:8000/api/wallet/transactions" }
+            per_page: { type: integer, example: 20 }
+            to: { type: integer, nullable: true, example: 20 }
+            total: { type: integer, example: 47 }
+
+    Error:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code:
+              type: string
+              description: Stable machine-readable error code.
+              example: "INSUFFICIENT_FUNDS"
+            message:
+              type: string
+              example: "Insufficient funds for this operation."
+            details:
+              type: object
+              nullable: true
+              description: Present only for validation errors — a map of field name → list of messages.
+              additionalProperties:
+                type: array
+                items:
+                  type: string
+
+  responses:
+    ValidationError:
+      description: The request body failed validation.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: "VALIDATION_ERROR"
+              message: "The given data was invalid."
+              details:
+                email: ["The email has already been taken."]
+
+    MoneyValidationError:
+      description: Validation failed or the idempotency key was missing/reused.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            validation:
+              value:
+                error:
+                  code: "VALIDATION_ERROR"
+                  message: "The given data was invalid."
+                  details: { amount_minor: ["The amount minor must be at least 1."] }
+            keyRequired:
+              value:
+                error: { code: "IDEMPOTENCY_KEY_REQUIRED", message: "The Idempotency-Key header is required for this request." }
+            keyReuse:
+              value:
+                error: { code: "IDEMPOTENCY_KEY_REUSE", message: "This idempotency key was already used with a different request." }
+
+    Unauthenticated:
+      description: Missing or invalid bearer token.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: { code: "UNAUTHENTICATED", message: "Authentication is required." }
+
+    UnauthorizedWallet:
+      description: The caller is not allowed to access this resource.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: { code: "UNAUTHORIZED_WALLET", message: "You are not allowed to access this resource." }
+
+    RequestInProgress:
+      description: A request with the same idempotency key is still being processed.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: { code: "REQUEST_IN_PROGRESS", message: "A request with this idempotency key is already in progress." }
+
+    RateLimited:
+      description: Too many requests — rate limit exceeded.
+      headers:
+        Retry-After:
+          description: Seconds to wait before retrying.
+          schema: { type: integer }
+        X-RateLimit-Limit:
+          schema: { type: integer }
+        X-RateLimit-Remaining:
+          schema: { type: integer }
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: { code: "RATE_LIMITED", message: "Too many requests. Please slow down." }

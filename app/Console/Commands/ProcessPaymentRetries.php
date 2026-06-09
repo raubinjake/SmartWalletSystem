@@ -42,13 +42,23 @@ class ProcessPaymentRetries extends Command
         $dispatched = 0;
 
         DB::transaction(function () use (&$dispatched) {
+            $lockMode = 'for update';
+            try {
+                $version = DB::connection()->getPdo()->getAttribute(\PDO::ATTR_SERVER_VERSION);
+                if (version_compare($version, '8.0.0', '>=')) {
+                    $lockMode = 'for update skip locked';
+                }
+            } catch (\Throwable $e) {
+                // Keep the default 'for update' if version check fails
+            }
+
             $due = Transaction::query()
                 ->where('status', TransactionStatus::RetryScheduled)
                 ->where('next_retry_at', '<=', now())
                 ->orderBy('next_retry_at')
                 ->limit(100)
                 // FOR UPDATE SKIP LOCKED: overlapping scheduler ticks skip rows another tick already holds.
-                ->lock('for update skip locked')
+                ->lock($lockMode)
                 ->get();
 
             foreach ($due as $tx) {

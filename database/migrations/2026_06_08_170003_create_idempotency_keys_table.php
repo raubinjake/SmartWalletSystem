@@ -18,7 +18,7 @@ return new class extends Migration
             $table->json('response_body')->nullable();
             $table->enum('status', ['in_progress', 'completed'])->default('in_progress');
             $table->timestamp('locked_at')->nullable();
-            $table->timestamp('expires_at');
+            $table->timestamp('expires_at')->nullable();
             $table->timestamps();
 
             // The idempotency GATE: per-user uniqueness, enforced by the DB (never an app read).

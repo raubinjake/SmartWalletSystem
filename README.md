@@ -102,6 +102,12 @@ php artisan schedule:work    # REQUIRED: drives auto-retry (runs payments:proces
 All money endpoints require `Authorization: Bearer <token>` and an `Idempotency-Key` header.
 Errors use one envelope: `{"error": {"code": "...", "message": "..."}}`. Money is always integer minor units.
 
+> **Interactive docs (Swagger UI):** once the server is running, open
+> **<http://127.0.0.1:8000/docs/>**. The page is fully static (no DB needed) and is driven by the
+> OpenAPI 3.0 spec at [`public/docs/openapi.yaml`](public/docs/openapi.yaml), also reachable at
+> `/docs/openapi.yaml`. Use the **Authorize** button to paste a bearer token, then "Try it out" any
+> endpoint.
+
 | Method | Path | Notes |
 |---|---|---|
 | POST | `/api/register` | `{name,email,password}` → `{user, token}` |
